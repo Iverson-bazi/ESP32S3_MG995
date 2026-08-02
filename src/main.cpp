@@ -107,15 +107,57 @@ void handleBluetoothCommand(char cmd)
             break;
     }
 
+    // ===== 串口执行回复（双面验证）=====
+    // 在串口监视器打印清晰的执行结果，方便调试验证
+    Serial.println("========================================");
+    Serial.print("[串口执行回复] 收到指令: ");
+    Serial.println(cmd);
+    Serial.print("[串口执行回复] 执行结果: ");
     Serial.println(reply);
+    Serial.println("========================================");
 
+    // ===== BLE 确认回复（回传给手机）=====
     // 通过 BLE 通知回传给手机（确认信息）
     if (deviceConnected && pTxCharacteristic != nullptr)
     {
-        pTxCharacteristic->setValue(reply.c_str());
-        pTxCharacteristic->notify();
+        // 检查手机是否订阅了 TX 特征的 Notify 通知
+        // 通过读取 CCCD 描述符（BLE2902）的值判断：
+        //   0x0001 = 已订阅通知（Notify）
+        //   0x0000 = 未订阅
+        BLE2902 *cccd = (BLE2902 *)pTxCharacteristic->getDescriptorByUUID(BLEUUID((uint16_t)0x2902));
+        uint16_t cccdValue = 0;
+        if (cccd != nullptr)
+        {
+            // getValue() 返回指向值字节的指针，CCCD 是 2 字节（小端序）
+            uint8_t *val = cccd->getValue();
+            if (val != nullptr)
+            {
+                cccdValue = val[0] | (val[1] << 8);
+            }
+        }
+
+
+        if (cccdValue & 0x0001)
+        {
+            // 手机已订阅通知，正常发送
+            pTxCharacteristic->setValue(reply.c_str());
+            pTxCharacteristic->notify();
+            Serial.println("[BLE] 确认信息已通过 BLE 通知发送给手机");
+        }
+        else
+        {
+            // 手机未订阅通知，无法收到数据
+            Serial.println("[BLE] 警告：手机未订阅 Notify 通知，手机端将收不到回复！");
+            Serial.println("[BLE] 请在手机 App 中开启 TX 特征（6E400003）的'订阅通知/Notify'功能");
+        }
+    }
+    else
+    {
+        Serial.println("[BLE] 手机未连接，无法发送 BLE 确认信息");
     }
 }
+
+
 
 
 
@@ -175,12 +217,14 @@ void setup()
     BLEService *pService = pServer->createService(BLE_SERVICE_UUID);
 
     // 创建 RX 特征（手机写入）
+    // 同时支持 WRITE（带响应）和 WRITE_NR（无响应），兼容更多蓝牙调试助手 App
     BLECharacteristic *pRxCharacteristic =
         pService->createCharacteristic(
             BLE_CHAR_RX_UUID,
-            BLECharacteristic::PROPERTY_WRITE
+            BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_WRITE_NR
         );
     pRxCharacteristic->setCallbacks(new MyCallbacks());
+
 
     // 创建 TX 特征（ESP32 通知手机）
     pTxCharacteristic =
