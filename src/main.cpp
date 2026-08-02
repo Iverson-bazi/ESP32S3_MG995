@@ -1,6 +1,8 @@
 #include <Arduino.h>
-#include <WiFi.h>
-#include <BluetoothSerial.h>
+#include <BLEDevice.h>
+#include <BLEServer.h>
+#include <BLEUtils.h>
+#include <BLE2902.h>
 
 
 #define SERVO_PIN 5
@@ -25,10 +27,17 @@
 #define OFFSET_ANGLE 30
 
 
-// 蓝牙串口对象
-BluetoothSerial SerialBT;
+// ===== BLE 配置 =====
+// 使用标准 Nordic UART Service (NUS)，兼容大多数蓝牙调试助手 App
+#define BLE_SERVICE_UUID        "6E400001-B5A3-F393-E0A9-E50E24DCCA9E"
+#define BLE_CHAR_RX_UUID        "6E400002-B5A3-F393-E0A9-E50E24DCCA9E"  // 手机 -> ESP32（写）
+#define BLE_CHAR_TX_UUID        "6E400003-B5A3-F393-E0A9-E50E24DCCA9E"  // ESP32 -> 手机（通知）
+
+BLECharacteristic *pTxCharacteristic;
+bool deviceConnected = false;
 
 
+// 舵机控制函数
 void servoWriteAngle(int angle)
 {
 
@@ -70,45 +79,132 @@ void servoWriteAngle(int angle)
 // 处理蓝牙接收到的指令
 void handleBluetoothCommand(char cmd)
 {
+    String reply;
+
     switch (cmd)
     {
         case '0':
             // 舵机调整到 0° 位置
             servoWriteAngle(0);
-            SerialBT.println("Servo -> 0 deg");
+            reply = "[OK] 已收到指令 0，舵机已转到 0° 位置";
             break;
 
         case '1':
             // 以初始位置(90°)为基准向左偏转30° -> 60°
             servoWriteAngle(INITIAL_ANGLE - OFFSET_ANGLE);
-            SerialBT.println("Servo -> left 30 deg (60 deg)");
+            reply = "[OK] 已收到指令 1，舵机已向左偏转 30°（当前 60°）";
             break;
 
         case '2':
             // 以初始位置(90°)为基准向右偏转30° -> 120°
             servoWriteAngle(INITIAL_ANGLE + OFFSET_ANGLE);
-            SerialBT.println("Servo -> right 30 deg (120 deg)");
+            reply = "[OK] 已收到指令 2，舵机已向右偏转 30°（当前 120°）";
             break;
 
         default:
             // 未知指令，提示用户
-            SerialBT.println("Unknown command. Send 0 / 1 / 2");
+            reply = "[ERR] 未知指令，请发送 0 / 1 / 2";
             break;
     }
+
+    Serial.println(reply);
+
+    // 通过 BLE 通知回传给手机（确认信息）
+    if (deviceConnected && pTxCharacteristic != nullptr)
+    {
+        pTxCharacteristic->setValue(reply.c_str());
+        pTxCharacteristic->notify();
+    }
 }
+
+
+
+// BLE 服务端回调（连接/断开）
+class MyServerCallbacks : public BLEServerCallbacks
+{
+    void onConnect(BLEServer *pServer)
+    {
+        deviceConnected = true;
+        Serial.println("BLE device connected");
+    }
+
+    void onDisconnect(BLEServer *pServer)
+    {
+        deviceConnected = false;
+        Serial.println("BLE device disconnected");
+        // 重新开始广播，方便再次连接
+        BLEDevice::startAdvertising();
+    }
+};
+
+
+// BLE 接收回调（手机发送数据）
+class MyCallbacks : public BLECharacteristicCallbacks
+{
+    void onWrite(BLECharacteristic *pCharacteristic)
+    {
+        std::string value = pCharacteristic->getValue();
+
+        if (value.length() > 0)
+        {
+            // 取第一个字符作为指令
+            char cmd = value[0];
+            Serial.print("BLE received: ");
+            Serial.println(cmd);
+            handleBluetoothCommand(cmd);
+        }
+    }
+};
 
 
 void setup()
 {
 
     Serial.begin(115200);
-
-    // 初始化蓝牙串口（设备名：ESP32_Servo）
-    SerialBT.begin("ESP32_Servo");
-    Serial.println("Bluetooth started, device name: ESP32_Servo");
+    delay(500);
+    Serial.println("ESP32 BLE Servo Control starting...");
 
 
-    // ESP32 Arduino Core 2.x
+    // ===== 初始化 BLE =====
+    BLEDevice::init("ESP32_Servo");  // 蓝牙设备名称
+
+    BLEServer *pServer = BLEDevice::createServer();
+    pServer->setCallbacks(new MyServerCallbacks());
+
+    // 创建 UART 服务
+    BLEService *pService = pServer->createService(BLE_SERVICE_UUID);
+
+    // 创建 RX 特征（手机写入）
+    BLECharacteristic *pRxCharacteristic =
+        pService->createCharacteristic(
+            BLE_CHAR_RX_UUID,
+            BLECharacteristic::PROPERTY_WRITE
+        );
+    pRxCharacteristic->setCallbacks(new MyCallbacks());
+
+    // 创建 TX 特征（ESP32 通知手机）
+    pTxCharacteristic =
+        pService->createCharacteristic(
+            BLE_CHAR_TX_UUID,
+            BLECharacteristic::PROPERTY_NOTIFY
+        );
+    pTxCharacteristic->addDescriptor(new BLE2902());
+
+    pService->start();
+
+    // 开始广播
+    BLEAdvertising *pAdvertising = BLEDevice::getAdvertising();
+    pAdvertising->addServiceUUID(BLE_SERVICE_UUID);
+    pAdvertising->setScanResponse(true);
+    pAdvertising->setMinPreferred(0x06);
+    pAdvertising->setMinPreferred(0x12);
+    BLEDevice::startAdvertising();
+
+    Serial.println("BLE advertising started, device name: ESP32_Servo");
+
+
+    // ===== 初始化舵机 PWM =====
+    // ESP32 Arduino Core 3.x
     ledcSetup(
         PWM_CHANNEL,
         PWM_FREQ,
@@ -132,13 +228,6 @@ void setup()
 
 void loop()
 {
-    // 检查蓝牙是否有数据
-    if (SerialBT.available())
-    {
-        char cmd = SerialBT.read();
-        handleBluetoothCommand(cmd);
-    }
-
-    // 小延时，避免占用过多CPU
+    // BLE 数据接收由回调函数处理，这里无需额外逻辑
     delay(10);
 }
